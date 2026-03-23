@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""
+canvas — CLI tool for downloading and managing Canvas LMS course content.
+
+Usage:
+  canvas setup                          Configure token and base URL
+  canvas add <alias> <course_id> [dir]  Register a course
+  canvas courses                        List registered courses
+  canvas ls <alias>                     List modules and folders for a course
+  canvas download <alias> [--force]     Download all content for a course
+  canvas download-all [--force]         Download all registered courses
+  canvas status <alias>                 Show download status for a course
+  canvas folders <alias>                List Canvas folders for a course
+"""
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from canvas_tools.api import CanvasAPI
+from canvas_tools.config import (
+    load as load_config, save as save_config,
+    get_token, get_base_url, add_course, get_course, list_courses,
+)
+from canvas_tools.downloader import Downloader
+from canvas_tools import manifest as mf_mod
+
+
+def get_api(config, course_alias=None):
+    token = get_token(config)
+    base = get_base_url(config)
+    if not token or not base:
+        print("Error: Run 'canvas setup' first to configure token and base URL.")
+        sys.exit(1)
+    if course_alias:
+        c = get_course(config, course_alias)
+        if not c:
+            print(f"Error: Course '{course_alias}' not found. Run 'canvas add' first.")
+            sys.exit(1)
+        return CanvasAPI(base, token, c["course_id"]), c
+    return CanvasAPI(base, token, 0), None
+
+
+# ── Commands ─────────────────────────────────────────────────────────────
+
+def cmd_setup(args):
+    config = load_config()
+    print("Canvas CLI Setup")
+    print("─" * 40)
+
+    current_url = get_base_url(config)
+    url = input(f"Canvas base URL [{current_url or 'https://yourschool.instructure.com'}]: ").strip()
+    if url:
+        config["base_url"] = url.rstrip("/")
+
+    current_token = get_token(config)
+    masked = f"...{current_token[-8:]}" if current_token else ""
+    token = input(f"API token [{masked}]: ").strip()
+    if token:
+        config["token"] = token
+
+    save_config(config)
+    print("\nConfig saved to ~/.canvas-cli/config.json")
+
+    # Test connection
+    api = CanvasAPI(get_base_url(config), get_token(config), 0)
+    try:
+        courses = api.get_user_courses()
+        print(f"Connected! Found {len(courses)} active courses:")
+        for c in courses[:10]:
+            print(f"  [{c['id']}] {c.get('name', 'Unnamed')}")
+        if len(courses) > 10:
+            print(f"  ... and {len(courses) - 10} more")
+    except Exception as e:
+        print(f"Warning: Could not connect — {e}")
+
+
+def cmd_add(args):
+    config = load_config()
+    alias = args.alias
+    course_id = int(args.course_id)
+    save_dir = os.path.abspath(args.directory or os.path.join(os.getcwd(), alias))
+
+    # Try to get course name
+    name = alias
+    try:
+        api = CanvasAPI(get_base_url(config), get_token(config), course_id)
+        info = api.get_course_info()
+        name = info.get("name", alias)
+        print(f"Course: {name}")
+    except Exception:
+        pass
+
+    os.makedirs(save_dir, exist_ok=True)
+    add_course(config, alias, course_id, save_dir, name)
+    print(f"Added '{alias}' → {save_dir}")
+
+
+def cmd_courses(args):
+    config = load_config()
+    courses = list_courses(config)
+    if not courses:
+        print("No courses registered. Use 'canvas add <alias> <course_id>' to add one.")
+        return
+    print(f"{'Alias':<15} {'Course ID':<12} {'Name':<35} {'Directory'}")
+    print("─" * 90)
+    for alias, c in courses.items():
+        mpath = os.path.join(c["save_dir"], ".canvas_manifest.json")
+        mf = mf_mod.load(mpath) if os.path.exists(mpath) else {}
+        print(f"{alias:<15} {c['course_id']:<12} {c.get('name', ''):<35} {c['save_dir']}")
+        print(f"{'':>15} {len(mf)} items tracked")
+
+
+def cmd_ls(args):
+    config = load_config()
+    api, course = get_api(config, args.alias)
+
+    print(f"\nModules for {course.get('name', args.alias)}:")
+    print("─" * 60)
+    modules = api.get_modules(include_items=True)
+    for m in modules:
+        items = m.get("items", [])
+        files = [i for i in items if i["type"] == "File"]
+        pages = [i for i in items if i["type"] == "Page"]
+        other = len(items) - len(files) - len(pages)
+        parts = []
+        if files:
+            parts.append(f"{len(files)} files")
+        if pages:
+            parts.append(f"{len(pages)} pages")
+        if other:
+            parts.append(f"{other} other")
+        detail = ", ".join(parts) if parts else "empty"
+        print(f"  {m['name']}  ({detail})")
+
+    print(f"\nFolders:")
+    print("─" * 60)
+    try:
+        folders = api.get_folders()
+        for f in folders:
+            if f.get("files_count", 0) == 0:
+                continue
+            print(f"  {f['full_name']}  ({f['files_count']} files)")
+    except Exception as e:
+        print(f"  Could not list: {e}")
+
+
+def cmd_folders(args):
+    config = load_config()
+    api, course = get_api(config, args.alias)
+
+    print(f"\nFolders for {course.get('name', args.alias)}:")
+    print("─" * 60)
+    folders = api.get_folders()
+    for f in folders:
+        fc = f.get("files_count", 0)
+        print(f"  [{f['id']}] {f['full_name']}  ({fc} files)")
+
+        if args.verbose and fc > 0:
+            try:
+                resp = api._session.get(f"{api.base}/api/v1/folders/{f['id']}/files", params={"per_page": 100}, timeout=15)
+                if resp.ok:
+                    for fi in resp.json():
+                        sz = fi.get("size", 0)
+                        print(f"         {fi['display_name']}  ({sz:,} bytes)")
+            except Exception:
+                pass
+
+
+def cmd_download(args):
+    config = load_config()
+    api, course = get_api(config, args.alias)
+
+    save_dir = course["save_dir"]
+    manifest_path = os.path.join(save_dir, ".canvas_manifest.json")
+
+    if args.force and os.path.exists(manifest_path):
+        os.remove(manifest_path)
+        print("Manifest cleared — will re-download everything.\n")
+
+    dl = Downloader(api, save_dir, manifest_path, convert_pptx=not args.no_pdf, skip_videos=not args.include_videos)
+    dl.download_all()
+
+
+def cmd_download_all(args):
+    config = load_config()
+    courses = list_courses(config)
+    if not courses:
+        print("No courses registered.")
+        return
+    for alias in courses:
+        print(f"\n{'='*60}")
+        print(f"  Downloading: {alias}")
+        print(f"{'='*60}")
+        args.alias = alias
+        cmd_download(args)
+
+
+def cmd_status(args):
+    config = load_config()
+    _, course = get_api(config, args.alias)
+    save_dir = course["save_dir"]
+    manifest_path = os.path.join(save_dir, ".canvas_manifest.json")
+    mf = mf_mod.load(manifest_path)
+
+    total = len(mf)
+    files = sum(1 for k in mf if k.startswith("file:"))
+    pages = sum(1 for k in mf if k.startswith("page:"))
+    urls = sum(1 for k in mf if k.startswith("url:"))
+    missing = sum(1 for v in mf.values() if v.get("local_path") and not os.path.exists(v["local_path"]))
+
+    print(f"\nStatus for {course.get('name', args.alias)}:")
+    print(f"  Directory  : {save_dir}")
+    print(f"  Tracked    : {total} items ({files} files, {pages} pages, {urls} links)")
+    if missing:
+        print(f"  Missing    : {missing} files on disk (re-run download to fix)")
+    else:
+        print(f"  All files  : present on disk")
+
+    # Count by folder
+    folders = {}
+    for v in mf.values():
+        lp = v.get("local_path", "")
+        if lp and os.path.exists(lp):
+            rel = os.path.relpath(lp, save_dir)
+            top = rel.split(os.sep)[0]
+            folders[top] = folders.get(top, 0) + 1
+    if folders:
+        print(f"\n  By folder:")
+        for f, c in sorted(folders.items()):
+            print(f"    {f:<25} {c} files")
+
+
+# ── Main ─────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="canvas",
+        description="Canvas LMS course content downloader",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    # setup
+    sub.add_parser("setup", help="Configure token and base URL")
+
+    # add
+    p_add = sub.add_parser("add", help="Register a course")
+    p_add.add_argument("alias", help="Short name for the course (e.g. eti301)")
+    p_add.add_argument("course_id", help="Canvas course ID (from URL)")
+    p_add.add_argument("directory", nargs="?", help="Local save directory (default: ./<alias>)")
+
+    # courses
+    sub.add_parser("courses", help="List registered courses")
+
+    # ls
+    p_ls = sub.add_parser("ls", help="List modules and folders")
+    p_ls.add_argument("alias", help="Course alias")
+
+    # folders
+    p_folders = sub.add_parser("folders", help="List Canvas folders")
+    p_folders.add_argument("alias", help="Course alias")
+    p_folders.add_argument("-v", "--verbose", action="store_true", help="Show files in each folder")
+
+    # download
+    p_dl = sub.add_parser("download", help="Download all content for a course")
+    p_dl.add_argument("alias", help="Course alias")
+    p_dl.add_argument("--force", action="store_true", help="Clear manifest and re-download everything")
+    p_dl.add_argument("--no-pdf", action="store_true", help="Skip pptx→pdf conversion")
+    p_dl.add_argument("--include-videos", action="store_true", help="Include video files (skipped by default)")
+
+    # download-all
+    p_da = sub.add_parser("download-all", help="Download all registered courses")
+    p_da.add_argument("--force", action="store_true")
+    p_da.add_argument("--no-pdf", action="store_true")
+    p_da.add_argument("--include-videos", action="store_true")
+
+    # status
+    p_st = sub.add_parser("status", help="Show download status")
+    p_st.add_argument("alias", help="Course alias")
+
+    args = parser.parse_args()
+
+    commands = {
+        "setup": cmd_setup,
+        "add": cmd_add,
+        "courses": cmd_courses,
+        "ls": cmd_ls,
+        "folders": cmd_folders,
+        "download": cmd_download,
+        "download-all": cmd_download_all,
+        "status": cmd_status,
+    }
+
+    if args.command in commands:
+        commands[args.command](args)
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
